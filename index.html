@@ -94,7 +94,7 @@ main section.card{display:none}main section.card.show{display:block}html,body{ov
 </main>
 <script>
 "use strict";
-const BUILD="v0.9.37 · Nov 28 2026";// bump on every push
+const BUILD="v0.9.38 · Dec 1 2026";// bump on every push
 const $=id=>document.getElementById(id), S={loc:null,wx:null,tide:null,cur:{}};
 const LS={get:(k,d)=>{try{return JSON.parse(localStorage.getItem(k))??d}catch(e){return d}},set:(k,v)=>localStorage.setItem(k,JSON.stringify(v))};try{localStorage.removeItem("seaLife")}catch(e){}// v0.9.11 had a Sea life switch; sea life is always on now
 const esc=s=>String(s??"").replace(/[&<>"]/g,c=>({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;"}[c]));
@@ -2179,6 +2179,252 @@ wmReadout=async function(lat,lon,again){if(WM.tapRetryT){clearTimeout(WM.tapRetr
 // span only, only when the scene is on (body.wbOn) and only in light theme. Text, scrims and the dark theme are untouched, so every text
 // contrast value is unchanged (minimum 4.60).
 {const st=document.createElement("style");st.id="wm937-ico";st.textContent='@media (prefers-color-scheme:light){body.wbOn #now .row>div:first-child>span[style*="font-size:28px"]{filter:drop-shadow(0 0 .6px rgba(20,35,50,.9)) drop-shadow(0 1px 1.5px rgba(20,35,50,.45))}}';document.head.appendChild(st)}
+// v0.9.38 (1/1): wind map waypoints (Wind change 12 + 13). Markers for app-owned stations, saved spots and public
+// boat ramps; a top card; a Favorites tab that reuses the existing `favs` list; a layer toggle; long-press to add a spot.
+// Ramps are not baked in: a small state-bbox index lives here; ramps/sc.json and ramps/nc.json are fetched same-origin
+// only when the view intersects that state, then cached (memory, then localStorage). 0 Open-Meteo calls for pins or ramps
+// lists; a tap loads wind+temp+conditions in one point request, counted in the existing 520/min and 4000/h budget.
+// Public access is only from official snapshots (see ramps/*.json). Nothing is written to the repo from the app.
+const WP={date:"2026-11-28",mem:{},fetches:{},fail:{},layers:null,marks:[],hooked:0,cardOn:0,seq:0,
+ cache:new Map(),pin:new Map(),outside:0,note:"",hold:0};
+const WP_STATES=[
+ {id:"sc",name:"South Carolina",file:"ramps/sc.json",s:32.03,n:35.22,w:-83.36,e:-78.50},
+ {id:"nc",name:"North Carolina",file:"ramps/nc.json",s:33.75,n:36.59,w:-84.33,e:-75.40}
+];
+const WP_SRC={scdnr:"SCDNR",ncwrc:"NC Wildlife Resources Commission",horry:"Horry County GIS",gtown:"Georgetown County GIS",osm:"OpenStreetMap"};
+const WP_TTL=typeof WM_TTL==="number"?WM_TTL:36e5;
+function wpLayers(){if(WP.layers)return WP.layers;try{const x=JSON.parse(localStorage.getItem("wp:layers"));if(x&&typeof x=="object")WP.layers={ramps:x.ramps!==false,stations:x.stations!==false,favorites:x.favorites!==false}}catch(e){}
+ if(!WP.layers)WP.layers={ramps:true,stations:true,favorites:true};return WP.layers}
+function wpSetLayer(k,on){const L=wpLayers();L[k]=!!on;try{localStorage.setItem("wp:layers",JSON.stringify(L))}catch(e){}wpDraw()}
+function wpFavs(){let f;try{f=LS.get("favs",[])}catch(e){return[]}if(!Array.isArray(f))return[];
+ return f.map(x=>{if(!x||typeof x!="object")return null;const lat=+x.lat,lon=+x.lon;if(!isFinite(lat)||!isFinite(lon)||Math.abs(lat)>90||Math.abs(lon)>180)return null;
+  return Object.assign({},x,{lat,lon,name:String(x.name||"Spot").slice(0,80)})}).filter(Boolean)}
+function wpSaveFavs(f){try{LS.set("favs",f.slice(-24))}catch(e){}try{renderFavs()}catch(e){wpDraw()}}
+function wpIsFav(lat,lon){return wpFavs().some(x=>Math.abs(x.lat-lat)<1e-4&&Math.abs(x.lon-lon)<1e-4)}
+function wpToggleFav(spot){let f=wpFavs();const i=f.findIndex(x=>Math.abs(x.lat-spot.lat)<1e-4&&Math.abs(x.lon-spot.lon)<1e-4);
+ if(i>=0)f.splice(i,1);else f.push({name:spot.name,lat:spot.lat,lon:spot.lon});wpSaveFavs(f);if(WP.cardOn)wpRenderCard(WP.spot,WP.cardData)}
+// —— ramp files (same-origin, not Open-Meteo; do not touch the wind budget)
+function wpHit(b,v){return v.n>=b.s&&v.s<=b.n&&v.e>=b.w&&v.w<=b.e}
+function wpFileUrl(file){try{const b=(location.href||"").split("#")[0];return new URL(file,b).href}catch(e){return file}}
+function wpIntersecting(){if(!WM.map)return[];try{return WP_STATES.filter(b=>wpHit(b,wmView()))}catch(e){return[]}}
+async function wpLoadState(st){if(WP.mem[st.id]&&WP.mem[st.id].ramps)return WP.mem[st.id];
+ if(WP.mem[st.id]&&WP.mem[st.id].then)return WP.mem[st.id];
+ try{const c=LS.get("wp:r:"+st.id,null);if(c&&c.date===WP.date&&Array.isArray(c.ramps)){WP.mem[st.id]=c;return c}}catch(e){}
+ const url=wpFileUrl(st.file),p=fetch(url).then(async r=>{if(!r.ok)throw new Error("HTTP "+r.status);const j=await r.json();
+  if(!j||!Array.isArray(j.ramps))throw new Error("bad ramp file");WP.mem[st.id]=j;delete WP.fail[st.id];
+  try{LS.set("wp:r:"+st.id,j)}catch(e){}return j}).catch(e=>{delete WP.mem[st.id];WP.fail[st.id]=(st.name||st.id)+": "+(e.message||e);wpNote();return null});
+ WP.fetches[st.id]=(WP.fetches[st.id]||0)+1;WP.mem[st.id]=p;return p}
+function wpEnsureRamps(){if(!WM.map||!wpLayers().ramps){WP.outside=0;return Promise.resolve()}
+ const need=wpIntersecting();WP.outside=need.length?0:1;if(!need.length){wpNote();return Promise.resolve()}
+ return Promise.all(need.map(wpLoadState)).then(()=>{wpNote();wpDraw()})}
+function wpRampsInView(){const out=[];if(!wpLayers().ramps||!WM.map)return out;let v;try{v=wmView()}catch(e){return out}
+ for(const st of WP_STATES){const j=WP.mem[st.id];if(!j||!j.ramps||!wpHit(st,v))continue;
+  for(const r of j.ramps)if(r.a<=v.n+0.2&&r.a>=v.s-0.2&&r.o<=v.e+0.2&&r.o>=v.w-0.2)out.push({kind:"ramp",name:r.n,lat:r.a,lon:r.o,src:r.s,lanes:r.l,docks:r.d,parking:r.p,fee:r.f,agency:r.g,water:r.w,date:j.date||WP.date})}
+ return out}
+function wpNote(){const n=$("wpNote");if(!n)return;let t="";
+ if(Object.keys(WP.fail).length)t="Couldn't load ramps"+(Object.keys(WP.fail).length? " ("+Object.values(WP.fail).join("; ")+")":"")+". Will try again when you move the map.";
+ else if(WP.outside&&wpLayers().ramps)t="Ramps not available here yet";
+ n.textContent=t;n.style.display=t?"block":"none";WP.note=t}
+// —— stations already in the app (no new list requests)
+function wpStations(){const out=[],seen=new Set();
+ const add=(kind,id,name,lat,lon)=>{if(!isFinite(lat)||!isFinite(lon))return;const k=kind+":"+(id||(lat.toFixed(3)+","+lon.toFixed(3)));if(seen.has(k))return;seen.add(k);
+  out.push({kind,id:id||"",name:name||kind,lat:+lat,lon:+lon})};
+ try{for(const s of (typeof NDBC!=="undefined"?NDBC:[]))add("buoy",s[0],s[3]||s[0],s[1],s[2])}catch(e){}
+ try{for(const s of (LS.get("tideStations2",{})||{}).s||[])add("tide",s[0],(s[1]||"Tide station")+(s[2]?", "+s[2]:""),s[3],s[4])}catch(e){}
+ try{for(const s of (LS.get("curStations",{})||{}).s||[])add("current",s[0],s[1]||"Current station",s[2],s[3])}catch(e){}
+ try{for(const s of (LS.get("wtStations",{})||{}).s||[])add("watertemp",s[0],s[1]||"Water-temp station",s[2],s[3])}catch(e){}
+ return out}
+const WP_KIND={ramp:"Boat ramp",buoy:"Buoy",tide:"Tide station",current:"Current station",watertemp:"Water-temp station",spot:"Spot",fav:"Spot"};
+// —— thinning + reserved UI
+function wpPad(r,p){return{l:r.left-p,t:r.top-p,r:r.right+p,b:r.bottom+p,w:r.width+2*p,h:r.height+2*p}}
+function wpOverlap(a,b){return a.l<b.r&&a.r>b.l&&a.t<b.b&&a.b>b.t}
+function wpReserved(){const wrap=$("wmWrap");if(!wrap)return[];const W=wrap.getBoundingClientRect(),out=[];
+ const add=(el,p)=>{if(!el)return;const r=el.getBoundingClientRect();if(r.width&&r.height&&r.right>W.left&&r.left<W.right&&r.bottom>W.top&&r.top<W.bottom)out.push(wpPad(r,p||4))};
+ add(document.querySelector("#wmMap .leaflet-control-zoom"),6);add($("wmFsBtn"),6);add($("wmMsg"),4);add($("wmLeg"),2);
+ add($("wpCard"),6);add($("wpLay"),4);add($("wpNote"),4);
+ const mk=el=>{if(!el||!WM.map)return;try{const ll=el.getLatLng(),p=WM.map.latLngToContainerPoint(ll),r=W;
+  out.push({l:r.left+p.x-14,t:r.top+p.y-28,r:r.left+p.x+14,b:r.top+p.y+6})}catch(e){}};
+ mk(WM.tapMk);mk(WM.mk);return out}
+function wpCandidates(){const v=wmView(),c=WM.map.getCenter(),L=wpLayers(),out=[];
+ const d2=(a,b)=>{const x=a.lat-b.lat,y=(a.lon-b.lon)*Math.cos(c.lat*Math.PI/180);return x*x+y*y};
+ if(L.favorites)for(const f of wpFavs())out.push({kind:"fav",name:f.name,lat:f.lat,lon:f.lon,pri:0,d:d2(f,c)});
+ if(L.ramps)for(const r of wpRampsInView())out.push(Object.assign({pri:1,d:d2(r,c)},r));
+ if(L.stations)for(const s of wpStations())if(s.lat<=v.n+0.3&&s.lat>=v.s-0.3&&s.lon<=v.e+0.3&&s.lon>=v.w-0.3)
+  out.push(Object.assign({pri:2,d:d2(s,c)},s));
+ out.sort((a,b)=>a.pri-b.pri||a.d-b.d);return out}
+function wpThin(list){const z=WM.map.getZoom(),minPx=Math.max(22,26+(12-z)*5),maxN=z<=6?8:z<=8?14:z<=10?22:z<=12?30:40;
+ const res=wpReserved(),kept=[],pts=[];
+ for(const s of list){if(kept.length>=maxN)break;let p;try{p=WM.map.latLngToContainerPoint([s.lat,s.lon])}catch(e){continue}
+  const wrap=$("wmMap").getBoundingClientRect(),icon={l:wrap.left+p.x-14,t:wrap.top+p.y-34,r:wrap.left+p.x+14,b:wrap.top+p.y+2};
+  if(res.some(r=>wpOverlap(icon,r)))continue;
+  if(pts.some(q=>Math.hypot(q.x-p.x,q.y-p.y)<minPx))continue;
+  // drop a station sitting on a kept ramp/fav (~100 m)
+  if(s.pri>0&&kept.some(k=>k.pri<s.pri&&Math.hypot(k.lat-s.lat,(k.lon-s.lon)*Math.cos(s.lat*Math.PI/180))*111000<120))continue;
+  kept.push(s);pts.push(p)}return kept}
+// —— icons (teardrop pins; ramps use a distinct square-top mark). Arrow = wind TO, from the loaded grid only when it is at the view's step.
+function wpGridTo(lat,lon){if(!WM.wf||typeof wmCoarse=="function"&&wmCoarse())return null;
+ try{const s=WM.wf.sample(lat,lon);if(!s||!isFinite(s.fromDeg))return null;return (s.fromDeg+180)%360}catch(e){return null}}
+function wpIcon(spot){const to=wpGridTo(spot.lat,spot.lon),fav=spot.kind==="fav"||wpIsFav(spot.lat,spot.lon);
+  const inner=to==null?'<i class="wpDot"></i>':'<i class="wpArr" style="transform:rotate('+(to+45)+'deg)"></i>';
+  const k=spot.kind==="ramp"?"ramp":spot.kind==="fav"?"fav":"st";
+  return L.divIcon({className:"wpPin wp-"+k+(fav?" isFav":""),html:'<span class="wpTear">'+inner+(spot.kind==="ramp"?'<em class="wpRampG"></em>':"")+"</span>",iconSize:[26,34],iconAnchor:[13,32],popupAnchor:[0,-28]})}
+function wpClearMarks(){for(const m of WP.marks)try{WM.map.removeLayer(m)}catch(e){}WP.marks=[]}
+function wpDraw(){if(!WM.map||S.view!="wind"){wpClearMarks();return}let kept=[];
+ try{kept=wpThin(wpCandidates())}catch(e){console.warn("waypoints:",e);kept=[]}
+ wpClearMarks();
+ for(const s of kept){const m=L.marker([s.lat,s.lon],{icon:wpIcon(s),keyboard:true,title:s.name,riseOnHover:true,pane:WM.map.getPane("wpPins")?"wpPins":"markerPane",zIndexOffset:s.kind==="fav"?200:s.kind==="ramp"?100:0});
+  m.on("click",e=>{L.DomEvent.stop(e);WP.ignoreTap=1;wpOpen(s)});
+  m.on("keydown",e=>{if(e.originalEvent&&(e.originalEvent.key==="Enter"||e.originalEvent.key===" ")){L.DomEvent.stop(e);wpOpen(s)}});
+  m.addTo(WM.map);m._wp=s;WP.marks.push(m)}
+ WP.shown=kept;wpNote()}
+function wpSyncArrows(){for(const m of WP.marks)if(m._wp)try{m.setIcon(wpIcon(m._wp))}catch(e){}}
+// —— card (top of the map, inset so it clears +/− and fullscreen)
+function wpKindLabel(s){return WP_KIND[s.kind]||"Spot"}
+function wpSrcLabel(s){if(!s||!s.src)return"";return String(s.src).split("+").map(k=>WP_SRC[k]||k).join(" · ")}
+function wpHourLine(t){try{const p=Object.fromEntries(new Intl.DateTimeFormat("en-US",{timeZone:"America/New_York",month:"2-digit",day:"2-digit",year:"2-digit",hour:"numeric",minute:"2-digit",hourCycle:"h12",timeZoneName:"short"}).formatToParts(new Date(t)).map(x=>[x.type,x.value]));
+  return "Forecast: Wind, "+p.month+"/"+p.day+"/"+p.year+", "+p.hour+(p.minute&&p.minute!="00"?":"+p.minute:"")+" "+p.dayPeriod+" "+p.timeZoneName}catch(e){return "Forecast: Wind"}}
+function wpOpen(s){WP.spot=s;WP.cardOn=1;WP.cardData=null;wpRenderCard(s,null);wpFetch(s).then(d=>{if(WP.spot===s){WP.cardData=d;wpRenderCard(s,d)}}).catch(e=>wpRenderCard(s,{err:e.message||String(e)}))}
+function wpClose(){WP.cardOn=0;WP.spot=null;WP.cardData=null;const c=$("wpCard");if(c)c.style.display="none"}
+function wpWindLine(kt,gust,from,srcTag){const to=isFinite(from)?(from+180)%360:null;
+ const arr=to==null?"":arrow(from);// app helper: arrow points where the wind is blowing TO
+ const g=isFinite(gust)?", max "+Math.round(gust)+" kt":"";
+ const c=isFinite(from)?" "+card(from)+" "+Math.round(from)+"°":"";
+ return '<div class="wpWind">'+arr+" <b>"+(isFinite(kt)?Math.round(kt)+" kt":"—")+"</b>"+g+c+"</div>"+(srcTag?'<div class="wpSrcTag">'+esc(srcTag)+"</div>":"")}
+function wpExtra(s){const bits=[];if(s.lanes)bits.push(s.lanes+(+s.lanes===1?" lane":" lanes"));
+ if(s.docks)bits.push(typeof s.docks==="number"?s.docks+(s.docks===1?" dock":" docks"):"dock");
+ if(s.parking)bits.push(typeof s.parking==="number"?s.parking+" parking":String(s.parking));
+ if(s.fee)bits.push(s.fee==="free"?"free":String(s.fee));if(s.agency)bits.push(s.agency);
+ if(s.water)bits.push(s.water);return bits.join(" · ")}
+function wpRenderCard(s,d){const el=$("wpCard");if(!el)return;el.style.display="block";const fav=wpIsFav(s.lat,s.lon);
+ const hour=WM.t||(Math.floor(Date.now()/36e5)*36e5);
+ let wind='<div class="mut">Getting the forecast…</div>',wx="",srcTag="",fail=0;
+ if(d&&d.missingHour){wind='<div class="mut">No value for this hour in the point forecast.</div>'}
+ else if(d&&d.err){// may still show a fine-grid value, never a coarse one
+  const g=wpGridWind(s.lat,s.lon,hour);
+  if(g){wind=wpWindLine(g.kt,g.gust,g.from,"From the loaded grid at "+g.step+"° step (approx). The exact point didn't load ("+d.err+").");}
+  else{wind='<div class="mut">No value yet: the exact point didn\'t load ('+esc(d.err)+") and a finer grid for this zoom isn\'t loaded.</div>";fail=1}}
+ else if(d&&d.ok){wind=wpWindLine(d.kt,d.gust,d.from,d.srcTag);if(d.temp!=null||d.wx)wx='<div class="wpWx">'+(d.temp!=null?Math.round(d.temp)+"°F":"")+(d.wx?(d.temp!=null?" · ":"")+esc(d.wx):"")+(d.icon?" "+d.icon:"")+"</div>"}
+ else{const g=wpGridWind(s.lat,s.lon,hour);if(g)wind=wpWindLine(g.kt,g.gust,g.from,"From the loaded grid at "+g.step+"° step (approx). Exact point loading…")}
+ const extra=s.kind==="ramp"?('<div class="wpMeta">'+esc(wpExtra(s)+(s.src?" · "+wpSrcLabel(s):"")+(s.date?" · snapshot "+s.date:""))+'</div><div class="wpWarn">Confirm before you go. Conditions and access can change.</div>'):(s.id?'<div class="wpMeta">'+esc((s.kind==="buoy"?"NDBC ":"NOAA ")+s.id)+"</div>":"");
+ el.innerHTML='<div class="wpTop"><div><div class="wpType">'+esc(wpKindLabel(s))+'</div><div class="wpName">'+esc(s.name)+'</div></div><div class="wpBtns"><button type="button" class="sec wpStar" id="wpStar" title="'+(fav?"Remove from Favorites":"Add to Favorites")+'">'+(fav?"★":"☆")+'</button><button type="button" class="sec" id="wpX" title="Close" aria-label="Close">✕</button></div></div>'+
+  '<div class="wpHour">'+esc(wpHourLine(hour))+"</div>"+wind+wx+extra+
+  '<div class="wpRow"><button type="button" class="sec" id="wpGo">Forecast ›</button></div>';
+ $("wpStar").onclick=ev=>{ev.stopPropagation();wpToggleFav(s)};$("wpX").onclick=ev=>{ev.stopPropagation();wpClose()};
+ $("wpGo").onclick=ev=>{ev.stopPropagation();wpClose();setLoc({name:s.name,lat:s.lat,lon:s.lon});show("weather")}}
+function wpGridWind(lat,lon,t){if(typeof wmCoarse=="function"&&wmCoarse())return null;if(!WM.area||!WM.wf)return null;
+ const s=WM.wf.sample(lat,lon);if(!s)return null;let gust=NaN;try{const h=WM.area.H[WM.hi];if(h)gust=wmGrid(WM.area,lat,lon,h.g)}catch(e){}
+ const step=Math.abs((WM.area.A&&WM.area.A.dLat)||wmViewStep()||0);
+ return{kt:s.kt,from:s.fromDeg,gust,step:+step.toFixed(3)}}
+async function wpFetch(s){const k=s.lat.toFixed(4)+","+s.lon.toFixed(4),hit=WP.cache.get(k);
+ if(hit&&Date.now()-hit.fetchedAt<WP_TTL)return wpPick(hit,s);
+ if(WP.pin.has(k))return WP.pin.get(k);
+ const P=wpFetch2(s,k).finally(()=>WP.pin.delete(k));WP.pin.set(k,P);return P}
+async function wpFetch2(s,k){wmBackoffCheck();const w=typeof TapCheck!=="undefined"?TapCheck.tapWeight:2,wait=typeof wmBudgetWaitMs==="function"?wmBudgetWaitMs(w):0;
+ if(wait>0)await new Promise(r=>setTimeout(r,wait));wmBackoffCheck();
+ const u="https://api.open-meteo.com/v1/forecast?latitude="+s.lat.toFixed(4)+"&longitude="+s.lon.toFixed(4)+"&hourly=wind_speed_10m,wind_direction_10m,wind_gusts_10m,temperature_2m,weather_code&wind_speed_unit=kn&temperature_unit=fahrenheit&timeformat=unixtime&forecast_days=7&models=ncep_hrrr_conus,best_match";
+ WM.calls+=w;if(typeof wmBudgetAdd==="function")wmBudgetAdd(w);
+ const j=await wmFetchJ(u,15000);const raw={j,fetchedAt:Date.now()};WP.cache.set(k,raw);if(WP.cache.size>40)WP.cache.delete(WP.cache.keys().next().value);
+ return wpPick(raw,s)}
+function wpHourly(j,key){if(!j)return null;const H=j.hourly||(Array.isArray(j)?(j[0]&&j[0].hourly):null);if(!H)return null;
+ if(H[key])return H;const k=Object.keys(H).find(x=>x===key||x.startsWith(key+"_"));return k?H:null}
+function wpPick(raw,s){const j=raw.j,P=WindData.parseAll(j,null),B=WindData.blend(P,typeof WM_WD!=="undefined"?WM_WD:{});
+ const hour=WM.t||(Math.floor(Date.now()/36e5)*36e5);let h=B.hours.find(x=>x.t*1000===hour);
+ if(!h)return{err:"No value for this hour in the point forecast.",missingHour:1,fetchedAt:raw.fetchedAt};
+ const kt=h.s[0],gust=h.g[0],from=h.d[0];
+ let temp,code,model=h.model==="hrrr"?"ncep_hrrr_conus":"best_match";
+ const pack=Array.isArray(j)?j[0]:j,H=pack&&pack.hourly;
+ if(H&&Array.isArray(H.time)){let ix=H.time.findIndex(t=>(typeof t==="number"?t*1000:Date.parse(t))===hour);if(ix<0)ix=0;
+  const tkey=["temperature_2m_"+model,"temperature_2m"].find(k=>Array.isArray(H[k]));
+  const wkey=["weather_code_"+model,"weather_code"].find(k=>Array.isArray(H[k]));
+  if(tkey)temp=H[tkey][ix];if(wkey)code=H[wkey][ix]}
+ const wx=code!=null&&typeof WMO!=="undefined"?WMO[code]||"":"";
+ const icon=code!=null&&typeof WICON==="function"?WICON(code,typeof isNight==="function"?isNight(hour,s.lat,s.lon):false):"";
+ return{ok:1,kt,gust,from,temp,code,wx,icon,model:h.model,srcTag:"Exact point (Open-Meteo · "+(h.model==="hrrr"?"HRRR":"longer-range")+")",fetchedAt:raw.fetchedAt}}
+function wpRefreshCard(){if(WP.cardOn&&WP.spot)wpRenderCard(WP.spot,WP.cardData)}
+// —— favorites tab (same `favs` list as the header ☆)
+function wpMountFavView(){if($("favview"))return;const sec=document.createElement("section");sec.id="favview";sec.className="card";
+ sec.innerHTML='<h2>Favorites</h2><div class="mut" id="favHelp">Saved spots live only on this device. Tap one to open it on the wind map. ✕ removes it.</div><div id="favList"></div>';
+ document.querySelector("main").appendChild(sec);wpPaintFavView()}
+function wpPaintFavView(){const el=$("favList");if(!el)return;const f=wpFavs();
+ if(!f.length){el.innerHTML='<div class="mut">No favorites yet. Tap ☆ on a waypoint card, use ☆ in the header, or long-press the wind map to add a spot.</div>';return}
+ el.innerHTML=f.map((x,i)=>'<div class="wpFavRow" data-i="'+i+'"><button type="button" class="sec wpFavGo">'+esc(x.name)+'</button><span class="mut">'+x.lat.toFixed(3)+", "+x.lon.toFixed(3)+'</span><button type="button" class="sec" data-x="'+i+'" title="Remove">✕</button></div>').join("");
+ el.querySelectorAll(".wpFavGo").forEach((b,i)=>b.onclick=()=>wpGoFav(f[i]));
+ el.querySelectorAll("[data-x]").forEach(b=>b.onclick=()=>{const n=wpFavs();n.splice(+b.dataset.x,1);wpSaveFavs(n)})}
+function wpGoFav(x){setLoc({name:x.name,lat:x.lat,lon:x.lon,pinTide:x.pinTide,pinCur:x.pinCur});show("wind");
+ const go=()=>{if(WM.map)WM.map.setView([x.lat,x.lon],Math.max(WM.map.getZoom(),11),{animate:false})};setTimeout(go,200);setTimeout(go,800)}
+function wpInstallView(){if(!VIEWS.some(x=>x[0]==="favorites")){const i=Math.max(0,VIEWS.findIndex(x=>x[0]==="wind"));VIEWS.splice(i<0?1:i+1,0,["favorites","Favorites",["favview"]])}
+ if(!wpInstallView.wrapped){wpInstallView.wrapped=1;const _show=show;show=function(v){if(v==="favorites")wpMountFavView();const r=_show.apply(this,arguments);if(v==="favorites")wpPaintFavView();return r}}}
+// —— long-press / context menu to add a spot (own list = favs)
+function wpAddSpot(lat,lon,name){if(!isFinite(lat)||!isFinite(lon))return;
+ let n=name;if(!n){try{n=prompt("Name this spot","Spot")}catch(e){return}if(!n)return}
+ const spot={kind:"spot",name:String(n).slice(0,80),lat:+lat,lon:+lon};if(!wpIsFav(lat,lon)){const f=wpFavs();f.push(spot);wpSaveFavs(f)}wpOpen(spot);return spot}
+function wpBindLongPress(map){let t=0,start=null,moved=0;
+ const down=e=>{const ll=e.latlng||(e.touches&&WM.map.containerPointToLatLng(L.DomEvent.getMousePosition(e)));if(!ll)return;
+  start=ll;moved=0;clearTimeout(t);t=setTimeout(()=>{t=0;if(moved||!start)return;const s=wpAddSpot(start.lat,start.lng);if(s)WP.hold=1},550)};
+ const move=e=>{if(!start)return;const ll=e.latlng;if(ll&&map.latLngToContainerPoint(start).distanceTo(map.latLngToContainerPoint(ll))>10){moved=1;clearTimeout(t)}};
+ const up=()=>{clearTimeout(t);start=null};
+ map.on("mousedown",down);map.on("touchstart",down);map.on("mousemove",move);map.on("touchmove",move);map.on("mouseup",up);map.on("touchend",up);
+ map.on("contextmenu",e=>{L.DomEvent.preventDefault(e);if(e.latlng){const s=wpAddSpot(e.latlng.lat,e.latlng.lng);if(s)WP.hold=1}})}
+// —— layer toggle (bottom-left; clears +/−, fullscreen, banner)
+// Chrome lives in #wpChrome, a sibling of #wmWrap (not inside it), so leaving full screen reflows #wmWrap the same as v0.9.37.
+function wpSyncChromeBox(){const wrap=$("wmWrap"),host=$("wpChrome"),sec=$("windmap");if(!wrap||!host||!sec)return;const wr=wrap.getBoundingClientRect(),sr=sec.getBoundingClientRect(),cs=getComputedStyle(sec),bt=parseFloat(cs.borderTopWidth)||0,bl=parseFloat(cs.borderLeftWidth)||0;host.style.top=(wr.top-sr.top-bt)+"px";host.style.left=(wr.left-sr.left-bl)+"px";host.style.width=wr.width+"px";host.style.height=wr.height+"px"}
+function wpAfterMapBox(){const F=WM.fs,y=(F&&!F.on&&typeof F.y==="number")?F.y:scrollY;wpSyncChromeBox();if(WM.map&&F&&!F.on){let c=WM.map.getCenter();const z=WM.map.getZoom();if(F.got&&F.got.equals(c)&&F.z==z&&F.want)c=F.want;WM.fsSizing=1;try{WM.map.invalidateSize({pan:false});WM.map.setView(c,z,{animate:false})}finally{WM.fsSizing=0}F.want=c;F.z=z;F.got=WM.map.getCenter()}if(scrollY!==y)scrollTo(0,y);requestAnimationFrame(()=>{if(!(WM.fs&&WM.fs.on)&&scrollY!==y)scrollTo(0,y)})}
+function wpScheduleChromeSync(){if(wpScheduleChromeSync.p)return;wpScheduleChromeSync.p=1;requestAnimationFrame(()=>{wpScheduleChromeSync.p=0;wpSyncChromeBox()})}
+function wpBindFsFix(){if(wpBindFsFix.on)return;wpBindFsFix.on=1;const sec=$("windmap"),wrap=$("wmWrap"),kick=()=>wpAfterMapBox(),schedule=()=>{requestAnimationFrame(()=>{requestAnimationFrame(()=>{kick();setTimeout(kick,0);setTimeout(kick,80);setTimeout(kick,200)})})},syncLater=()=>{wpScheduleChromeSync();requestAnimationFrame(()=>{requestAnimationFrame(()=>{wpSyncChromeBox();setTimeout(wpSyncChromeBox,0);setTimeout(wpSyncChromeBox,80);setTimeout(wpSyncChromeBox,200)})})};
+ if(sec)new MutationObserver(()=>{if(!sec.classList.contains("wmFsOn"))schedule();else syncLater()}).observe(sec,{attributes:true,attributeFilter:["class"]});
+ addEventListener("popstate",schedule);addEventListener("resize",wpScheduleChromeSync);addEventListener("scroll",wpScheduleChromeSync,{capture:true,passive:true});
+ if(window.visualViewport){visualViewport.addEventListener("resize",wpScheduleChromeSync);visualViewport.addEventListener("scroll",wpScheduleChromeSync)}
+ if(window.ResizeObserver){const ro=new ResizeObserver(wpScheduleChromeSync);if(wrap)ro.observe(wrap);if(sec){ro.observe(sec);if(sec.parentElement)ro.observe(sec.parentElement)}}
+ if(sec){const mo=new MutationObserver(wpScheduleChromeSync);mo.observe(sec,{childList:true});if(sec.parentElement)mo.observe(sec.parentElement,{childList:true})}}
+
+function wpMountChrome(){if($("wpCard"))return;
+ const css=document.createElement("style");css.id="wp938-css";
+ css.textContent="#windmap{position:relative}#wpChrome{position:absolute;z-index:1100;pointer-events:none;overflow:hidden}#wpChrome>*{pointer-events:auto}#wpCard{display:none;position:absolute;left:58px;right:58px;top:8px;z-index:650;background:var(--card);color:var(--fg);border:1px solid var(--line);border-radius:12px;padding:8px 10px 10px;box-shadow:0 8px 24px #0006;max-height:78%;overflow:auto}"
+  +"#wpCard .wpTop{display:flex;justify-content:space-between;gap:8px;align-items:flex-start}#wpCard .wpType{font-size:11px;text-transform:uppercase;letter-spacing:.06em;color:var(--mut)}"
+  +"#wpCard .wpName{font-weight:800;font-size:16px;line-height:1.2;margin:1px 0 4px}#wpCard .wpBtns{display:flex;gap:6px;flex:none}#wpCard .wpBtns button{width:36px;height:36px;padding:0;border-radius:10px}"
+  +"#wpCard .wpHour{color:var(--mut);font-size:12px;margin-bottom:4px;line-height:1.3}#wpCard .wpWind{font-size:15px;font-weight:700;line-height:1.3;white-space:nowrap}"
+  +"#wpCard .wpWind .arrow{display:inline-block}#wpCard .wpSrcTag,.wpMeta,.wpWx{font-size:12px;color:var(--mut);margin-top:3px}#wpCard .wpWarn{font-size:11px;color:var(--mut);margin-top:4px}"
+  +"#wpCard .wpMeta,.wpWarn{line-height:1.3}#wpCard .wpRow{margin-top:6px}#wpCard #wpGo{padding:5px 10px}"
+  +"#wpLay{position:absolute;left:10px;bottom:44px;z-index:1100;width:44px;height:44px;padding:0;border-radius:10px;background:rgba(10,20,30,.78);color:#fff;border:1px solid rgba(255,255,255,.2)}"
+  +"#wpLay:focus-visible{outline:2px solid var(--acc);outline-offset:2px}#wpPanel{display:none;position:absolute;left:10px;bottom:94px;z-index:1110;background:var(--card);color:var(--fg);border:1px solid var(--line);border-radius:10px;padding:8px 10px;min-width:180px;box-shadow:0 8px 20px #0005}"
+  +"#wpPanel.open{display:block}#wpPanel label{display:flex;gap:8px;align-items:center;padding:4px 0;font-size:14px;color:var(--fg)}"
+  +"#wpNote{display:none;position:absolute;left:58px;right:58px;bottom:8px;z-index:1090;background:rgba(10,20,30,.8);color:#fff;border-radius:8px;padding:4px 8px;font-size:11px;text-align:center;pointer-events:none}"
+  +".wpPin{background:none!important;border:0!important}.wpTear{display:block;width:22px;height:22px;margin:0 auto;background:#fff;border:2px solid #0b1620;border-radius:50% 50% 50% 0;transform:rotate(-45deg);box-shadow:0 1px 3px #0006;position:relative}"
+  +".wp-ramp .wpTear{border-radius:6px 6px 6px 0;background:#f3f7fb;border-color:#0b1620}"
+  +".wp-fav .wpTear,.wpPin.isFav .wpTear{border-color:var(--acc)}"
+  +".wpArr,.wpDot{position:absolute;left:50%;top:50%;width:10px;height:10px;margin:-5px 0 0 -5px;transform-origin:50% 50%}"
+  +".wpArr{width:0;height:0;margin:-7px 0 0 -5px;border-left:5px solid transparent;border-right:5px solid transparent;border-bottom:12px solid var(--acc);background:none;transform-origin:50% 80%}"
+  +".wp-ramp .wpArr{border-bottom-color:#c47a16}.wpDot{border-radius:50%;background:#6a7d8c;width:8px;height:8px;margin:-4px 0 0 -4px}"
+  +".wpArr,.wpDot{transform:rotate(45deg)}"
+  +".wpArr[style*='rotate']{/* the inline rotate is composed in JS on .wpArr after the teardrop tilt */}"
+  +"#favList{display:grid;gap:8px;margin-top:8px}.wpFavRow{display:flex;gap:8px;align-items:center;flex-wrap:wrap}.wpFavGo{flex:1;text-align:left}"
+  +"@media (prefers-color-scheme:light){#wpLay{background:rgba(255,255,255,.9);color:#0a1621;border-color:var(--line)}#wpNote{background:rgba(255,255,255,.9);color:#0a1621}}";
+ document.head.appendChild(css);
+ const host=document.createElement("div");host.id="wpChrome";const card=document.createElement("div");card.id="wpCard";
+ const note=document.createElement("div");note.id="wpNote";
+ const btn=document.createElement("button");btn.id="wpLay";btn.type="button";btn.title="Map layers";btn.setAttribute("aria-label","Map layers");btn.innerHTML='<svg width="22" height="22" viewBox="0 0 24 24" aria-hidden="true"><path fill="currentColor" d="M12 3 2 9l10 6 10-6-10-6zm0 14.5L4.2 13 2 14.3 12 21l10-6.7L19.8 13 12 17.5z"/></svg>';
+ const pan=document.createElement("div");pan.id="wpPanel";pan.innerHTML='<label><input type="checkbox" id="wpLramps"> Ramps</label><label><input type="checkbox" id="wpLstations"> Stations</label><label><input type="checkbox" id="wpLfavorites"> Favorites</label><div class="mut" id="wpLhint" style="font-size:11px;margin-top:4px"></div>';
+ const sec=$("windmap");sec.appendChild(host);host.appendChild(card);host.appendChild(note);host.appendChild(btn);host.appendChild(pan);wpSyncChromeBox();
+ btn.onclick=e=>{e.stopPropagation();pan.classList.toggle("open");wpSyncPanel()};
+ pan.onclick=e=>e.stopPropagation();
+ ["ramps","stations","favorites"].forEach(k=>$("wpL"+k).onchange=e=>wpSetLayer(k,e.target.checked));
+ document.addEventListener("click",()=>pan.classList.remove("open"));
+ document.addEventListener("keydown",e=>{if(e.key==="Escape"){wpClose();pan.classList.remove("open")}})}
+function wpSyncPanel(){const L=wpLayers();["ramps","stations","favorites"].forEach(k=>{const b=$("wpL"+k);if(b)b.checked=!!L[k]});
+ const h=$("wpLhint");if(h)h.textContent=WP.outside?"Ramps not available here yet":(WP.fail.sc||WP.fail.nc||"")}
+// —— hook the wind map once it exists
+function wpHook(){if(WP.hooked||!WM.map)return;WP.hooked=1;wpMountChrome();wpBindFsFix();wpSyncChromeBox();
+ try{WM.map.createPane("wpPins");WM.map.getPane("wpPins").style.zIndex=460}catch(e){}
+ WM.map.on("moveend zoomend",()=>{wpEnsureRamps();wpDraw()});
+ wpBindLongPress(WM.map);wpEnsureRamps();wpDraw()}
+{const _show=wmShow;wmShow=async function(force){const r=await _show.apply(this,arguments);try{wpInstallView();wpHook();if(S.view==="wind"){wpEnsureRamps();wpDraw()}else{wpClose();wpClearMarks()}}catch(e){console.warn("waypoints:",e)}return r}}
+{const _hide=wmHide;wmHide=function(){try{wpClose();wpClearMarks()}catch(e){}_hide.apply(this,arguments)}}
+{const _sh=wmSetHour;wmSetHour=function(){_sh.apply(this,arguments);try{wpSyncArrows();wpRefreshCard()}catch(e){}}}
+{const _rf=renderFavs;renderFavs=function(){try{const raw=LS.get("favs",[]);if(!Array.isArray(raw))LS.set("favs",[]);else if(wpFavs().length!==raw.length)LS.set("favs",wpFavs())}catch(e){try{LS.set("favs",[])}catch(x){}}
+  try{_rf()}catch(e){try{$("favs").innerHTML=""}catch(x){}}try{wpPaintFavView();if(WM.map&&S.view==="wind")wpDraw()}catch(x){}}}
+{const _ro=wmReadout;wmReadout=async function(lat,lon,again){if(WP.ignoreTap){WP.ignoreTap=0;return}if(WP.hold){WP.hold=0;return}if(WP.cardOn&&!again){wpClose();return}return _ro.apply(this,arguments)}}
+wpInstallView();
+{const b=$("fav");if(b)b.onclick=()=>{if(!S.loc)return;const f=wpFavs();if(f.some(x=>x.lat==S.loc.lat&&x.lon==S.loc.lon))return;let n;try{n=prompt("Name this spot",S.loc.name)}catch(e){return}if(!n)return;f.push({...S.loc,name:n});wpSaveFavs(f)}}
 S.buoy={};$("build").textContent="Brinecast "+BUILD;renderLog();renderFavs();renderGo();show(new URLSearchParams(location.search).get("view")||LS.get("view","weather"));
 const qp=new URLSearchParams(location.search);
 if(qp.get("lat"))setLoc({name:qp.get("name")||"Spot",lat:+qp.get("lat"),lon:+qp.get("lon")});

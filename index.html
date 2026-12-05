@@ -94,7 +94,7 @@ main section.card{display:none}main section.card.show{display:block}html,body{ov
 </main>
 <script>
 "use strict";
-const BUILD="v0.9.39 · Dec 2 2026";// bump on every push
+const BUILD="v0.9.40 · Dec 4 2026";// bump on every push
 const $=id=>document.getElementById(id), S={loc:null,wx:null,tide:null,cur:{}};
 const LS={get:(k,d)=>{try{return JSON.parse(localStorage.getItem(k))??d}catch(e){return d}},set:(k,v)=>localStorage.setItem(k,JSON.stringify(v))};try{localStorage.removeItem("seaLife")}catch(e){}// v0.9.11 had a Sea life switch; sea life is always on now
 const esc=s=>String(s??"").replace(/[&<>"]/g,c=>({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;"}[c]));
@@ -2242,6 +2242,7 @@ function wpReserved(){const wrap=$("wmWrap");if(!wrap)return[];const W=wrap.getB
  const add=(el,p)=>{if(!el)return;const r=el.getBoundingClientRect();if(r.width&&r.height&&r.right>W.left&&r.left<W.right&&r.bottom>W.top&&r.top<W.bottom)out.push(wpPad(r,p||4))};
  add(document.querySelector("#wmMap .leaflet-control-zoom"),6);add($("wmFsBtn"),6);add($("wmMsg"),4);add($("wmLeg"),2);
  add($("wpCard"),6);add($("wpLay"),4);add($("wpNote"),4);
+ add($("wmCrBtn"),4);if($("windmap")&&$("windmap").classList.contains("wmFsOn")&&wrap.classList.contains("wmCrOpen"))add(document.querySelector(".leaflet-control-attribution"),4);
  const mk=el=>{if(!el||!WM.map)return;try{const ll=el.getLatLng(),p=WM.map.latLngToContainerPoint(ll),r=W;
   out.push({l:r.left+p.x-14,t:r.top+p.y-28,r:r.left+p.x+14,b:r.top+p.y+6})}catch(e){}};
  mk(WM.tapMk);mk(WM.mk);return out}
@@ -2471,6 +2472,86 @@ function wtHook(){if(!WM.map)return;wtPanel();if(WT.hooked)return;WT.hooked=1;wt
 {const _show=wmShow;wmShow=async function(){const r=await _show.apply(this,arguments);try{wtHook();if(S.view==="wind")wtDraw();else wtClear()}catch(e){console.warn("towns:",e)}return r}}
 {const _hide=wmHide;wmHide=function(){try{wtClear()}catch(e){}_hide.apply(this,arguments)}}
 {const _d=wpDraw;wpDraw=function(){const r=_d.apply(this,arguments);try{if(WT.hooked)wtDraw()}catch(e){}return r}}
+// v0.9.40 (1/2): town names keep clear of the selected-place pin and of the credits button/panel. wtPick and wtDraw are replaced (same rules as v0.9.39,
+// plus: boxes come from each element's live rect and are skipped when display:none or 0x0, so the collapsed full-screen credit bar frees its strip;
+// the pin's icon box (WM.mk, +4 px) and the full-screen credits button #wmCrBtn are reserved; an open credits panel is the attribution control, so its box is reserved too).
+// If the pin covers a label, the label is moved just below the pin, still centred on the town's point, and is dropped only if that spot fails the other checks.
+wtPick=function(){const map=WM.map,z=map.getZoom(),sz=map.getSize(),b=map.getBounds().pad(.05),boxes=[],out=[],pin=[];
+ const cr=map.getContainer().getBoundingClientRect();
+ const live=(e,p,into)=>{if(!e)return;try{if(getComputedStyle(e).display==="none")return}catch(x){return}const r=e.getBoundingClientRect();if(!(r.width>0&&r.height>0))return;(into||boxes).push([r.left-cr.left-p,r.top-cr.top-p,r.right-cr.left+p,r.bottom-cr.top+p])};
+ for(const sel of [".leaflet-control-zoom",".leaflet-control-attribution","#wmFsBtn","#wmLeg","#wpLay","#wpNote","#wmCrBtn"])live(document.querySelector(sel),2);
+ try{if(WM.mk&&WM.mk._map)live(WM.mk.getElement(),4,pin)}catch(e){}
+ const hit=(bx,list)=>list.some(o=>bx[0]<o[2]&&bx[2]>o[0]&&bx[1]<o[3]&&bx[3]>o[1]);
+ const inMap=bx=>bx[0]>=0&&bx[1]>=0&&bx[2]<=sz.x&&bx[3]<=sz.y;
+ const cap=Math.max(6,Math.round(sz.x*sz.y/9000));
+ for(const r of wtRows()){if(r.z>z)break;if(!b.contains([r.lat,r.lon]))continue;
+  const font=wtFont(r.z),w=wtWidth(r.n,font)+6,h=r.z<=6?17:r.z<=8?16:15,p=map.latLngToContainerPoint([r.lat,r.lon]);
+  let bx=[p.x-w/2-3,p.y-h/2-2,p.x+w/2+3,p.y+h/2+2],ay=h/2;
+  if(!inMap(bx)||hit(bx,boxes)||(pin.length&&hit(bx,pin))){
+   if(!(pin.length&&hit(bx,pin)))continue;
+   const gap=3,top=pin[0][3]+gap;ay=p.y-top;bx=[p.x-w/2-3,top-2,p.x+w/2+3,top+h+2];
+   if(!inMap(bx)||hit(bx,boxes)||hit(bx,pin))continue}
+  boxes.push(bx);out.push({r,font,w,h,ay});if(out.length>=cap)break}
+ return out};
+wtDraw=function(){if(!WM.map)return;wtClear();if(!WT.on||S.view!=="wind")return;
+ for(const o of wtPick()){const cls="wtLbl"+(o.r.z<=6?" wt1":o.r.z<=8?" wt2":"");
+  const icon=L.divIcon({className:cls,html:o.r.n.replace(/[&<>"]/g,c=>({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;"}[c])),iconSize:[o.w,o.h],iconAnchor:[o.w/2,o.ay]});
+  WT.marks.push(L.marker([o.r.lat,o.r.lon],{icon,pane:"wtTowns",interactive:false,keyboard:false,bubblingMouseEvents:true}).addTo(WM.map))}};
+// v0.9.40 (2/2): full screen shows a small round (i) credits button instead of the white Leaflet attribution bar. The bar is the same Leaflet control
+// (display:none while collapsed, shown above the button when the button is tapped), so the credit text and links are identical and follow layer changes.
+// Outside full screen nothing is added or changed. The open state lives on #wmWrap (not #windmap) so the full-screen class observer is not disturbed.
+const WC={open:false,hooked:0,btn:null,key:""};
+function wcCss(){if($("wcCss"))return;const css=document.createElement("style");css.id="wcCss";
+ css.textContent="#wmCrBtn{display:none;position:absolute;right:8px;bottom:8px;z-index:1100;width:36px;height:36px;padding:0;margin:0;align-items:center;justify-content:center;border-radius:50%;"
+ +"background:rgba(10,20,30,.82);color:#fff;border:2px solid rgba(255,255,255,.85);box-shadow:0 0 0 1px rgba(0,0,0,.45),0 1px 6px rgba(0,0,0,.5);cursor:pointer;touch-action:manipulation;-webkit-tap-highlight-color:transparent}"
+ +"#wmCrBtn svg{width:20px;height:20px;pointer-events:none}#wmCrBtn:focus-visible{outline:2px solid #4fc3f7;outline-offset:2px}#wmCrBtn[aria-expanded=true]{background:#fff;color:#0a1621;border-color:#0a1621}"
+ +"#windmap.wmFsOn #wmCrBtn{display:flex}"
+ +"#windmap.wmFsOn #wmWrap:not(.wmCrOpen) .leaflet-control-attribution{display:none!important}"
+ +"#windmap.wmFsOn #wmWrap.wmCrOpen .leaflet-bottom.leaflet-right{bottom:50px;right:8px}"
+ +"#windmap.wmFsOn #wmWrap.wmCrOpen .leaflet-control-attribution{margin:0!important;max-width:min(440px,calc(100vw - 96px));white-space:normal;box-sizing:border-box;padding:6px 9px;font-size:12px;line-height:1.45;border-radius:8px;box-shadow:0 2px 10px rgba(0,0,0,.5);background:rgba(255,255,255,.96)}";
+ document.head.appendChild(css)}
+function wcChrome(t){return !!(t&&t.closest&&t.closest("#wmCrBtn,.leaflet-control-attribution,#wmFsBtn,#wpLay,#wpPanel,#wpCard,#wmLeg,.leaflet-control-zoom"))}
+function wcConsumeFlags(){try{if(typeof WP!=="undefined"){WP.ignoreTap=0;WP.hold=0}}catch(x){}}
+function wcDismiss(e){if(!WC.open)return false;WC.open=false;WC.eat=1;WC.eatX=e&&e.clientX||0;WC.eatY=e&&e.clientY||0;if(WC.eatT)clearTimeout(WC.eatT);WC.eatT=setTimeout(()=>{WC.eat=0;WC.eatT=null},500);wcConsumeFlags();wcSync();return true}
+function wcRedraw(){try{const w=$("wmWrap"),b=$("wmCrBtn");if(w)w.offsetWidth;if(b)b.offsetWidth}catch(e){}try{if(typeof wpDraw==="function")wpDraw();else if(WT.hooked)wtDraw()}catch(e){}}
+function wcSync(){const sec=$("windmap"),wrap=$("wmWrap");if(!sec||!wrap||!WC.btn)return;const on=sec.classList.contains("wmFsOn");if(!on)WC.open=false;
+ wrap.classList.toggle("wmCrOpen",on&&WC.open);WC.btn.setAttribute("aria-expanded",on&&WC.open?"true":"false");
+ const k=(on?"1":"0")+(on&&WC.open?"1":"0");if(k!==WC.key){WC.key=k;wcRedraw();requestAnimationFrame(()=>{wcRedraw();requestAnimationFrame(wcRedraw)})}}
+// First user tap on the map or a ramp pin while the credits panel is open only dismisses it
+// (no readout, no tap-marker move, no request, no card). Intercepted at the source: a capture-phase
+// click on #wmWrap consumes exactly that gesture (and a delayed ghost click). pointerdown does not
+// dismiss, so a drag or pinch-zoom leaves the panel open. wmReadout / wpOpen are not gated, so
+// background refreshes (wmReadout(lat,lng,true) after a 429 retry or when ECMWF finishes), keyboard
+// Enter on a pin, and long-press / contextmenu behave as on the base.
+function wcArm(){if(WC.armed||!WM.map)return;WC.armed=1;
+ const wrap=$("wmWrap");if(!wrap)return;
+ const down=e=>{if(e.touches&&!e.touches.length)return;if(WC.open)return;WC.eat=0;if(WC.eatT){clearTimeout(WC.eatT);WC.eatT=null}};
+ const click=e=>{if(wcChrome(e.target))return;if(WC.open){wcDismiss(e);e.preventDefault();e.stopPropagation();e.stopImmediatePropagation();return}if(WC.eat){const near=Math.hypot((e.clientX||0)-WC.eatX,(e.clientY||0)-WC.eatY)<30;if(!near){WC.eat=0;if(WC.eatT){clearTimeout(WC.eatT);WC.eatT=null};return}e.preventDefault();e.stopPropagation();e.stopImmediatePropagation();WC.eat=0;if(WC.eatT){clearTimeout(WC.eatT);WC.eatT=null};wcConsumeFlags()}};
+ for(const ev of ["pointerdown","mousedown","touchstart"])wrap.addEventListener(ev,down,true);
+ wrap.addEventListener("click",click,true);
+ try{WM.map.on("resize",wcRedraw)}catch(e){}}
+function wcInit(){if(WC.hooked||!WM.map||!$("wmWrap")||!$("windmap"))return;WC.hooked=1;wcCss();
+ const b=document.createElement("button");b.id="wmCrBtn";b.type="button";b.title="Map credits";b.setAttribute("aria-label","Map credits");b.setAttribute("aria-expanded","false");
+ b.innerHTML='<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" aria-hidden="true"><circle cx="12" cy="12" r="9.5"/><path d="M12 11v6"/><circle cx="12" cy="7.4" r="1" fill="currentColor" stroke="none"/></svg>';
+ $("wmWrap").appendChild(b);WC.btn=b;b.addEventListener("click",()=>{WC.open=!WC.open;if(!WC.open){WC.eat=0;if(WC.eatT){clearTimeout(WC.eatT);WC.eatT=null}}wcSync()});
+ wcArm();
+ new MutationObserver(wcSync).observe($("windmap"),{attributes:true,attributeFilter:["class"]});wcSync()}
+function wcMk(){const m=WM.mk;if(!m||m.__wt940)return;m.__wt940=1;for(const ev of ["move","add","remove"])m.on(ev,()=>{try{if(WT.hooked)wtDraw()}catch(e){}});try{if(WT.hooked)wtDraw()}catch(e){}}
+{const _show=wmShow;wmShow=async function(){const r=await _show.apply(this,arguments);try{wcInit();wcMk()}catch(e){console.warn("credits:",e)}return r}}
+{const _cand=wpCandidates;wpCandidates=function(){
+  // The base d2 uses getCenter().lon, but a Leaflet LatLng exposes .lng, so d is
+  // always NaN and the pri/d sort is not a total order (the usual result is the
+  // source order: favourites, ramps in wpRampsInView / file order, then stations).
+  // Rebuild in that source order so thinning is deterministic and, outside full
+  // screen, matches the base. Do not re-sort by a repaired distance: that would
+  // change which ramps survive maxN and break non-FS parity.
+  const v=wmView(),c=WM.map.getCenter(),L=wpLayers(),out=[];
+  if(L.favorites)for(const f of wpFavs())out.push({kind:"fav",name:f.name,lat:f.lat,lon:f.lon,pri:0,d:NaN});
+  if(L.ramps)for(const r of wpRampsInView())out.push(Object.assign({pri:1,d:NaN},r));
+  if(L.stations)for(const s of wpStations())if(s.lat<=v.n+0.3&&s.lat>=v.s-0.3&&s.lon<=v.e+0.3&&s.lon>=v.w-0.3)
+   out.push(Object.assign({pri:2,d:NaN},s));
+  return out}}
+{const _res=wpReserved;wpReserved=function(){try{const w=$("wmWrap");if(w)w.offsetWidth;const b=$("wmCrBtn");if(b)b.offsetWidth}catch(e){}return _res.apply(this,arguments)}}
 S.buoy={};$("build").textContent="Brinecast "+BUILD;renderLog();renderFavs();renderGo();show(new URLSearchParams(location.search).get("view")||LS.get("view","weather"));
 const qp=new URLSearchParams(location.search);
 if(qp.get("lat"))setLoc({name:qp.get("name")||"Spot",lat:+qp.get("lat"),lon:+qp.get("lon")});
